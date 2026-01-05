@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 
 interface User {
@@ -6,7 +6,7 @@ interface User {
   username: string;
   role: 'admin' | 'user';
   createdAt: string;
-  sessionToken: string; // Thêm sessionToken
+  sessionToken: string;
 }
 
 export default function DashboardPage() {
@@ -24,54 +24,101 @@ export default function DashboardPage() {
     confirmPassword: ''
   });
 
-  // Hàm kiểm tra session
+  // Sử dụng useRef để quản lý interval
+  const sessionCheckIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const isCheckingRef = useRef<boolean>(false);
+
+  // Hàm dừng interval
+  const stopSessionCheck = useCallback(() => {
+    if (sessionCheckIntervalRef.current) {
+      console.log('🛑 [INTERVAL] Stopping session check');
+      clearInterval(sessionCheckIntervalRef.current);
+      sessionCheckIntervalRef.current = null;
+    }
+    isCheckingRef.current = false;
+  }, []);
+
+  // Hàm kiểm tra session - không có dependencies
   const checkSession = useCallback(async () => {
-    if (!currentUser) return;
+    // Kiểm tra trạng thái hiện tại
+    if (!currentUser || !sessionValid || isCheckingRef.current) {
+      if (!sessionValid) {
+        stopSessionCheck();
+      }
+      return;
+    }
+
+    // Đánh dấu đang kiểm tra để tránh gọi đồng thời
+    isCheckingRef.current = true;
     
     try {
-      const response = await fetch(`http://localhost:3000/api/auth/session?username=${currentUser.username}`, {
-        headers: {
-          'x-username': currentUser.username
+      const response = await fetch(
+        `http://localhost:3000/api/auth/session?username=${currentUser.username}`,
+        {
+          headers: {
+            'x-username': currentUser.username,
+            'x-session-token': currentUser.sessionToken
+          }
         }
-      });
+      );
+      
       const data = await response.json();
       
-      if (data.code === 'SESSION_EXPIRED') {
+      console.log('🔍 [SESSION CHECK]', data.code, data.valid, new Date().toISOString());
+      
+      if (!data.valid) {
+        // Session không hợp lệ
+        stopSessionCheck();
         setSessionValid(false);
-        handleAutoLogout();
+        
+        if (data.code === 'SESSION_REPLACED') {
+          localStorage.removeItem('user');
+          navigate('/login');
+        } else if (data.code === 'SESSION_EXPIRED') {
+          handleAutoLogout();
+        }
       }
     } catch (error) {
       console.error('Check session error:', error);
+    } finally {
+      // Reset trạng thái kiểm tra
+      isCheckingRef.current = false;
     }
-  }, [currentUser]);
+  }, [currentUser, sessionValid, navigate, stopSessionCheck]);
 
   // Tự động logout khi hết session
-  const handleAutoLogout = () => {
+  const handleAutoLogout = useCallback(() => {
+    stopSessionCheck();
+    
     if (currentUser) {
       fetch('http://localhost:3000/api/auth/logout', {
         method: 'POST',
         headers: { 
           'Content-Type': 'application/json',
-          'x-username': currentUser.username
+          'x-username': currentUser.username,
+          'x-session-token': currentUser.sessionToken
         },
         body: JSON.stringify({ username: currentUser.username })
       }).catch(console.error);
     }
     
     localStorage.removeItem('user');
-    alert('Phiên làm việc đã hết hạn. Vui lòng đăng nhập lại.');
+    setSessionValid(false);
     navigate('/login');
-  };
+  }, [currentUser, navigate, stopSessionCheck]);
 
   // Hàm xử lý logout thủ công
-  const handleLogout = async () => {
+  const handleLogout = useCallback(async () => {
+    stopSessionCheck();
+    
     if (currentUser) {
       try {
         await fetch('http://localhost:3000/api/auth/logout', {
           method: 'POST',
           headers: { 
             'Content-Type': 'application/json',
-            'x-username': currentUser.username
+            'x-username': currentUser.username,
+            'x-session-token': currentUser.sessionToken
           },
           body: JSON.stringify({ username: currentUser.username })
         });
@@ -81,18 +128,19 @@ export default function DashboardPage() {
     }
     
     localStorage.removeItem('user');
+    setSessionValid(false);
     navigate('/login');
-  };
+  }, [currentUser, navigate, stopSessionCheck]);
 
   // Hàm fetch với auto logout khi 401
   const fetchWithAuth = useCallback(async (url: string, options: RequestInit = {}) => {
-    if (!currentUser) throw new Error('No user logged in');
+    if (!currentUser || !sessionValid) throw new Error('No user logged in or session invalid');
     
     const defaultOptions: RequestInit = {
       ...options,
       headers: {
         'x-username': currentUser.username,
-        'x-session-token': currentUser.sessionToken, // Thêm session token
+        'x-session-token': currentUser.sessionToken,
         'Content-Type': 'application/json',
         ...options.headers,
       },
@@ -100,29 +148,30 @@ export default function DashboardPage() {
 
     const response = await fetch(url, defaultOptions);
     
-    // Nếu 401, kiểm tra lý do
     if (response.status === 401) {
       const data = await response.json();
       
-        if (data.code === 'SESSION_REPLACED') {
+      if (data.code === 'SESSION_REPLACED') {
         localStorage.removeItem('user');
         setSessionValid(false);
-        alert('⚠️ Tài khoản đã được đăng nhập từ thiết bị khác!');
+        stopSessionCheck();
         navigate('/login');
         throw new Error('Session replaced');
-        }
-
-        if (data.code === 'SESSION_EXPIRED') {
+      }
+      
+      if (data.code === 'SESSION_EXPIRED' || data.code === 'UNAUTHORIZED') {
+        setSessionValid(false);
+        stopSessionCheck();
         handleAutoLogout();
         throw new Error('Session expired');
-        }
+      }
     }
     
     return response;
-  }, [currentUser, navigate]);
+  }, [currentUser, sessionValid, navigate, handleAutoLogout, stopSessionCheck]);
 
+  // Effect để load user data
   useEffect(() => {
-    // Kiểm tra đã login chưa
     const userStr = localStorage.getItem('user');
     if (!userStr) {
       navigate('/login');
@@ -140,15 +189,47 @@ export default function DashboardPage() {
     }
   }, [navigate]);
 
+  // Setup session check interval
+  useEffect(() => {
+    // Cleanup trước khi setup mới
+    stopSessionCheck();
+    
+    // Không thiết lập interval nếu không có user hoặc session không hợp lệ
+    if (!currentUser || !sessionValid) {
+      return;
+    }
+
+    console.log('⏰ [INTERVAL] Starting session check every 3 seconds');
+    
+    // Check ngay lần đầu (sau 500ms để tránh trùng với các request khác)
+    const initialCheck = setTimeout(() => {
+      checkSession();
+    }, 500);
+    
+    // Sau đó check mỗi 3 giây
+    const interval = setInterval(() => {
+      checkSession();
+    }, 3000); // 3 giây
+    
+    sessionCheckIntervalRef.current = interval;
+    
+    // Cleanup
+    return () => {
+      clearTimeout(initialCheck);
+      clearInterval(interval);
+      isCheckingRef.current = false;
+    };
+  }, [currentUser, sessionValid, checkSession, stopSessionCheck]);
+
   // Fetch users khi currentUser đã được set
   useEffect(() => {
-    if (currentUser && currentUser.role === 'admin') {
+    if (currentUser && currentUser.role === 'admin' && sessionValid) {
       fetchUsers();
     }
-  }, [currentUser]);
+  }, [currentUser, sessionValid]);
 
   const fetchUsers = async () => {
-    if (!currentUser) return;
+    if (!currentUser || !sessionValid) return;
     
     try {
       const response = await fetchWithAuth('http://localhost:3000/api/users');
@@ -161,17 +242,23 @@ export default function DashboardPage() {
       }
     } catch (err) {
       console.error('Fetch users error:', err);
-      setError('Không thể kết nối đến server');
+      if (!(err instanceof Error && (err.message === 'Session expired' || err.message === 'Session replaced'))) {
+        setError('Không thể kết nối đến server');
+      }
     }
   };
 
+  // ... (các hàm khác giữ nguyên từ handleChangePassword trở đi)
+
+  // Rest of the component remains the same...
+  // Các phần còn lại của component giữ nguyên như trước
   const handleChangePassword = async () => {
     if (passwordData.newPassword !== passwordData.confirmPassword) {
       setError('Mật khẩu mới không khớp');
       return;
     }
 
-    if (!currentUser) return;
+    if (!currentUser || !sessionValid) return;
 
     try {
       const response = await fetchWithAuth('http://localhost:3000/api/auth/change-password', {
@@ -199,7 +286,10 @@ export default function DashboardPage() {
       }
     } catch (err) {
       console.error('Change password error:', err);
-      setError('Không thể kết nối đến server');
+      // Không hiển thị lỗi nếu session đã hết hạn
+      if (!(err instanceof Error && (err.message === 'Session expired' || err.message === 'Session replaced'))) {
+        setError('Không thể kết nối đến server');
+      }
     }
   };
 
@@ -208,7 +298,7 @@ export default function DashboardPage() {
       return;
     }
 
-    if (!currentUser) return;
+    if (!currentUser || !sessionValid) return;
 
     try {
       const response = await fetchWithAuth(`http://localhost:3000/api/users/${userId}`, {
@@ -233,12 +323,15 @@ export default function DashboardPage() {
       }
     } catch (err) {
       console.error('Delete user error:', err);
-      setError('Không thể kết nối đến server');
+      // Không hiển thị lỗi nếu session đã hết hạn
+      if (!(err instanceof Error && (err.message === 'Session expired' || err.message === 'Session replaced'))) {
+        setError('Không thể kết nối đến server');
+      }
     }
   };
 
   const handleDeleteCurrentAccount = () => {
-    if (!currentUser) return;
+    if (!currentUser || !sessionValid) return;
     
     if (window.confirm('Bạn có chắc chắn muốn xóa tài khoản của mình? Hành động này không thể hoàn tác!')) {
       handleDeleteUser(currentUser.id);
