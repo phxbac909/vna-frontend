@@ -6,6 +6,7 @@ interface User {
   username: string;
   role: 'admin' | 'user';
   createdAt: string;
+  sessionToken: string; // Thêm sessionToken
 }
 
 export default function DashboardPage() {
@@ -91,6 +92,7 @@ export default function DashboardPage() {
       ...options,
       headers: {
         'x-username': currentUser.username,
+        'x-session-token': currentUser.sessionToken, // Thêm session token
         'Content-Type': 'application/json',
         ...options.headers,
       },
@@ -98,18 +100,26 @@ export default function DashboardPage() {
 
     const response = await fetch(url, defaultOptions);
     
-    // Nếu 401 (session expired), logout
+    // Nếu 401, kiểm tra lý do
     if (response.status === 401) {
       const data = await response.json();
-      if (data.code === 'SESSION_EXPIRED' || data.code === 'UNAUTHORIZED') {
+      
+        if (data.code === 'SESSION_REPLACED') {
+        localStorage.removeItem('user');
         setSessionValid(false);
+        alert('⚠️ Tài khoản đã được đăng nhập từ thiết bị khác!');
+        navigate('/login');
+        throw new Error('Session replaced');
+        }
+
+        if (data.code === 'SESSION_EXPIRED') {
         handleAutoLogout();
         throw new Error('Session expired');
-      }
+        }
     }
     
     return response;
-  }, [currentUser]);
+  }, [currentUser, navigate]);
 
   useEffect(() => {
     // Kiểm tra đã login chưa
